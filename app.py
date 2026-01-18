@@ -29,7 +29,7 @@ def init_db():
             current_stock REAL DEFAULT 0,
             avg_cost REAL DEFAULT 0,
             price REAL DEFAULT 0,
-            location TEXT,
+            location TEXT, -- 貨架位址，如 A01
             safe_stock REAL DEFAULT 10,
             prod_type TEXT DEFAULT '成品'
         )
@@ -61,7 +61,7 @@ def init_db():
         )
     ''')
 
-    # 庫存異動日誌 (包含訂單明細數據)
+    # 庫存異動日誌
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS inventory_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,7 +87,7 @@ init_db()
 
 # --- 2. 資料模型 ---
 class ProductUpdate(BaseModel):
-    name: str; category: str; origin: str; vintage: int; safe_stock: float; prod_type: str; price: float
+    name: str; category: str; origin: str; vintage: int; safe_stock: float; prod_type: str; price: float; location: str
 
 class ProductCreate(BaseModel):
     sku: str; name: str; category: str; origin: str; vintage: int; base_unit: str; price: float; location: str; safe_stock: float; prod_type: str
@@ -124,7 +124,8 @@ def get_stats():
 @app.get("/api/products")
 def get_products():
     conn = sqlite3.connect(DB_FILE); conn.row_factory = sqlite3.Row
-    prods = [dict(r) for r in conn.execute("SELECT * FROM products ORDER BY id DESC").fetchall()]
+    # 預設按貨架位址排序，方便巡倉
+    prods = [dict(r) for r in conn.execute("SELECT * FROM products ORDER BY location ASC, id DESC").fetchall()]
     conn.close(); return prods
 
 @app.post("/api/products")
@@ -141,8 +142,17 @@ def add_product(prod: ProductCreate):
 @app.put("/api/products/{product_id}")
 def update_product(product_id: int, prod: ProductUpdate):
     conn = sqlite3.connect(DB_FILE)
-    conn.execute("UPDATE products SET name=?, category=?, origin=?, vintage=?, safe_stock=?, prod_type=?, price=? WHERE id=?", 
-                 (prod.name, prod.category, prod.origin, prod.vintage, prod.safe_stock, prod.prod_type, prod.price, product_id))
+    conn.execute("UPDATE products SET name=?, category=?, origin=?, vintage=?, safe_stock=?, prod_type=?, price=?, location=? WHERE id=?", 
+                 (prod.name, prod.category, prod.origin, prod.vintage, prod.safe_stock, prod.prod_type, prod.price, prod.location, product_id))
+    conn.commit(); conn.close(); return {"status": "success"}
+
+@app.delete("/api/products/{product_id}")
+def delete_product(product_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("SELECT COUNT(*) FROM inventory_logs WHERE product_id = ?", (product_id,))
+    if cursor.fetchone()[0] > 0: raise HTTPException(status_code=400, detail="已有交易紀錄，不可刪除品項。")
+    cursor.execute("DELETE FROM products WHERE id = ?", (product_id,))
     conn.commit(); conn.close(); return {"status": "success"}
 
 @app.get("/api/orders")
@@ -170,11 +180,11 @@ def get_order_details(order_id: str):
     order = cursor.fetchone()
     if not order: raise HTTPException(status_code=404, detail="單據不存在")
     cursor.execute("""
-        SELECT ABS(l.delta_qty) as qty, l.unit_price, p.name as product_name, p.sku as product_sku, 
-               p.base_unit, p.vintage, p.origin
+        SELECT ABS(l.delta_qty) as qty, l.unit_price, p.id as product_id, p.name as product_name, p.sku as product_sku, 
+               p.base_unit, p.vintage, p.origin, p.location as shelf_location
         FROM inventory_logs l
         JOIN products p ON l.product_id = p.id
-        WHERE l.order_id = ? AND l.type != 'VOID'
+        WHERE l.order_id = ? AND l.type IN ('IN', 'OUT')
     """, (order_id,))
     items = [dict(r) for r in cursor.fetchall()]
     conn.close()
@@ -206,6 +216,40 @@ def create_order(order: OrderCreate):
     except Exception as e: conn.rollback(); raise HTTPException(status_code=400, detail=str(e))
     finally: conn.close()
 
+@app.put("/api/orders/{order_id}")
+def update_existing_order(order_id: str, order_data: OrderCreate):
+    conn = sqlite3.connect(DB_FILE); cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT status, type FROM orders WHERE id = ?", (order_id,))
+        row = cursor.fetchone()
+        if not row or row[0] == 'VOIDED': raise Exception("單據無法編輯")
+        cursor.execute("SELECT product_id, delta_qty FROM inventory_logs WHERE order_id = ? AND type IN ('IN', 'OUT')", (order_id,))
+        old_logs = cursor.fetchall()
+        for pid, delta in old_logs:
+            cursor.execute("SELECT current_stock FROM products WHERE id = ?", (pid,))
+            curr_qty = cursor.fetchone()[0]
+            cursor.execute("UPDATE products SET current_stock = ? WHERE id = ?", (curr_qty - delta, pid))
+        cursor.execute("DELETE FROM inventory_logs WHERE order_id = ? AND type IN ('IN', 'OUT')", (order_id,))
+        new_total = sum(i.qty * i.unit_price for i in order_data.items)
+        cursor.execute("UPDATE orders SET entity_id = ?, total_amount = ?, note = ? WHERE id = ?", 
+                       (order_data.entity_id, new_total, order_data.note, order_id))
+        for item in order_data.items:
+            cursor.execute("SELECT current_stock, avg_cost FROM products WHERE id = ?", (item.product_id,))
+            res = cursor.fetchone()
+            old_qty, old_avg_cost = res
+            if order_data.type == 'OUT':
+                new_qty = old_qty - item.qty
+                new_avg_cost = old_avg_cost
+            else:
+                new_qty = old_qty + item.qty
+                new_avg_cost = ((old_qty * old_avg_cost) + (item.qty * item.unit_price)) / new_qty if new_qty > 0 else old_avg_cost
+            cursor.execute("UPDATE products SET current_stock = ?, avg_cost = ? WHERE id = ?", (new_qty, new_avg_cost, item.product_id))
+            cursor.execute("INSERT INTO inventory_logs (product_id, entity_id, order_id, type, delta_qty, before_qty, after_qty, unit_price, reason) VALUES (?,?,?,?,?,?,?,?,?)",
+                           (item.product_id, order_data.entity_id, order_id, order_data.type, item.qty if order_data.type == 'IN' else -item.qty, old_qty, new_qty, item.unit_price, order_data.note))
+        conn.commit(); return {"status": "success"}
+    except Exception as e: conn.rollback(); raise HTTPException(status_code=400, detail=str(e))
+    finally: conn.close()
+
 @app.post("/api/orders/{order_id}/void")
 def void_order(order_id: str):
     conn = sqlite3.connect(DB_FILE); cursor = conn.cursor()
@@ -219,7 +263,6 @@ def void_order(order_id: str):
         for pid, delta, price, eid in items:
             cursor.execute("SELECT current_stock FROM products WHERE id = ?", (pid,))
             old_qty = cursor.fetchone()[0]
-            # 反向沖銷
             new_qty = old_qty - delta
             cursor.execute("UPDATE products SET current_stock = ? WHERE id = ?", (new_qty, pid))
             cursor.execute("INSERT INTO inventory_logs (product_id, entity_id, order_id, type, delta_qty, before_qty, after_qty, unit_price, reason) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -273,11 +316,11 @@ def transform_inventory(req: TransformRequest):
 @app.get("/api/export/inventory")
 def export_inventory():
     conn = sqlite3.connect(DB_FILE); cursor = conn.cursor()
-    cursor.execute("SELECT sku, name, prod_type, category, origin, current_stock, base_unit, avg_cost, price, (current_stock * avg_cost) FROM products")
+    cursor.execute("SELECT sku, name, prod_type, category, origin, location, current_stock, base_unit, avg_cost, price, (current_stock * avg_cost) FROM products")
     rows = cursor.fetchall()
     output = io.StringIO(); output.write('\ufeff')
     writer = csv.writer(output)
-    writer.writerow(['貨號', '品名', '性質', '茶種', '產地', '庫存', '單位', '平均成本', '建議售價', '資產總值'])
+    writer.writerow(['貨號', '品名', '性質', '茶種', '產地', '貨架位址', '庫存', '單位', '平均成本', '建議售價', '資產總值'])
     writer.writerows(rows)
     return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=Tea_Stock_{datetime.now().strftime('%Y%m%d')}.csv"})
 
@@ -319,12 +362,12 @@ async def index():
     </style>
 </head>
 <body class="p-4 md:p-8 text-slate-800">
-    <!-- 列印專用隱藏區塊 (修正：移除 hidden 改用 visibility 避免 display 衝突) -->
+    <!-- 1. 列印專用隱藏區塊 -->
     <div id="print-section" style="display: none;">
         <div class="border-b-4 border-slate-900 pb-4 mb-6 flex justify-between items-end">
             <div>
                 <h1 class="text-3xl font-black mb-1">茶葉交易單據</h1>
-                <p class="text-sm text-slate-500 italic">系統正式輸出單據</p>
+                <p class="text-sm text-slate-500 italic">系統正式輸出單據 (含貨架位址)</p>
             </div>
             <div class="text-right font-bold">
                 <h2 id="print-order-id" class="text-xl font-black font-mono tracking-tighter">SO-XXXX</h2>
@@ -344,17 +387,17 @@ async def index():
                 <p id="print-order-status" class="font-black text-red-600 uppercase tracking-widest"></p>
             </div>
         </div>
-        <table class="w-full text-left mb-10 border-collapse">
+        <table class="w-full text-left mb-10 border-collapse text-sm">
             <thead>
                 <tr class="border-b-2 border-slate-900 bg-slate-50">
-                    <th class="py-3 px-2 text-xs font-black uppercase">貨號</th>
-                    <th class="py-3 px-2 text-xs font-black uppercase">品項明細</th>
+                    <th class="py-3 px-2 text-xs font-black uppercase">位址</th>
+                    <th class="py-3 px-2 text-xs font-black uppercase">貨號/品項</th>
                     <th class="py-3 px-2 text-right text-xs font-black uppercase">數量</th>
                     <th class="py-3 px-2 text-right text-xs font-black uppercase">單價</th>
                     <th class="py-3 px-2 text-right text-xs font-black uppercase">小計</th>
                 </tr>
             </thead>
-            <tbody id="print-items-body" class="text-sm"></tbody>
+            <tbody id="print-items-body"></tbody>
             <tfoot>
                 <tr class="border-t-2 border-slate-900 font-black">
                     <td colspan="4" class="py-4 px-2 text-right text-sm">合計總額 (TWD)</td>
@@ -366,17 +409,16 @@ async def index():
             <p class="border-t border-slate-300 pt-2 px-8 italic">經手人簽章</p>
             <p class="border-t border-slate-300 pt-2 px-8 italic">客戶/廠商簽章</p>
         </div>
-        <div class="mt-20 text-[9px] text-center text-slate-300 font-mono">
-            Generated by Master Pro v2.2 - System Official Document
-        </div>
     </div>
 
+    <!-- 2. 主介面內容 -->
     <div class="max-w-7xl mx-auto no-print">
-        <!-- 導航列 -->
         <header class="flex flex-col lg:flex-row justify-between items-center mb-8 border-b-2 border-green-600 pb-6 gap-4">
             <h1 class="text-4xl font-black text-green-900 tracking-tighter">🍃 茶葉進銷存 <span class="text-xs font-normal text-slate-400 block lg:inline lg:ml-2 italic uppercase">Master Pro v2.2</span></h1>
             <div class="flex flex-wrap items-center justify-center gap-3">
-                <button onclick="showModal('order-modal')" class="bg-indigo-600 text-white px-6 py-3 rounded-2xl hover:bg-indigo-700 shadow-xl transition-all font-black flex items-center gap-2">📦 開立單據</button>
+                <input type="text" id="search-input" oninput="handleSearch(event)" placeholder="搜尋品名、SKU、貨架(A01)..." 
+                       class="md:w-64 border-2 border-white rounded-2xl px-5 py-3 focus:border-green-500 outline-none transition shadow-inner bg-white/50 backdrop-blur-sm">
+                <button onclick="openNewOrderModal()" class="bg-indigo-600 text-white px-6 py-3 rounded-2xl hover:bg-indigo-700 shadow-xl transition-all font-black flex items-center gap-2">📦 開立單據</button>
                 <button onclick="showModal('history-modal')" class="bg-white text-slate-600 px-5 py-3 rounded-2xl border-2 border-slate-200 font-bold hover:bg-slate-50 transition-all">📑 單據歷史</button>
                 <button onclick="openTransformModal()" class="bg-blue-500 text-white px-5 py-3 rounded-2xl font-bold shadow-md">🧪 加工分裝</button>
                 <button onclick="showModal('report-modal')" class="bg-amber-500 text-white px-5 py-3 rounded-2xl font-bold shadow-md">📊 分析</button>
@@ -404,7 +446,7 @@ async def index():
         <div id="product-list" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-8"></div>
     </div>
 
-    <!-- 1. 單據歷史管理 Modal -->
+    <!-- 3. 單據歷史管理 Modal -->
     <div id="history-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 backdrop-blur-md no-print">
         <div class="bg-white rounded-[3rem] p-10 w-full max-w-6xl shadow-2xl flex flex-col max-h-[90vh]">
             <div class="flex justify-between items-center mb-8 border-b pb-4">
@@ -412,7 +454,7 @@ async def index():
                 <button onclick="closeModal('history-modal')" class="text-slate-400 text-4xl">&times;</button>
             </div>
             <div class="flex-1 overflow-y-auto custom-scrollbar">
-                <table class="w-full text-left font-bold">
+                <table class="w-full text-left font-bold border-collapse">
                     <thead>
                         <tr class="border-b-2 border-slate-100 text-slate-400 uppercase tracking-widest text-sm bg-slate-50">
                             <th class="py-5 px-4">日期</th><th>單號</th><th>性質</th><th>往來對象</th><th class="text-right">總額</th><th>狀態</th><th class="text-center">操作</th>
@@ -424,41 +466,70 @@ async def index():
         </div>
     </div>
 
-    <!-- 2. 單據開立 Modal -->
+    <!-- 4. 單據開立/編輯 Modal -->
     <div id="order-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 backdrop-blur-md no-print">
         <div class="bg-white rounded-[3rem] p-10 w-full max-w-5xl shadow-2xl flex flex-col max-h-[90vh]">
             <div class="flex justify-between items-center mb-8 border-b pb-4">
-                <h2 class="text-3xl font-black text-indigo-900 italic">📦 開立交易單據</h2>
+                <h2 id="order-modal-title" class="text-3xl font-black text-indigo-900 italic">📦 開立交易單據</h2>
                 <button onclick="closeModal('order-modal')" class="text-slate-400 text-4xl">&times;</button>
             </div>
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 overflow-hidden text-sm">
                 <div class="lg:col-span-4 space-y-6">
-                    <div><label class="block text-xs font-black text-slate-400 mb-1 uppercase">單據類型</label><select id="order-type" class="w-full border-2 p-3 rounded-xl font-bold bg-slate-50" onchange="refreshOrderEntities()"><option value="OUT">🛒 銷貨 (出庫)</option><option value="IN">🌿 進貨 (入庫)</option></select></div>
+                    <input type="hidden" id="editing-order-id">
+                    <div><label class="block text-xs font-black text-slate-400 mb-1 uppercase tracking-widest">單據類型</label><select id="order-type" class="w-full border-2 p-3 rounded-xl font-bold bg-slate-50" onchange="refreshOrderEntities()"><option value="OUT">🛒 銷貨 (出庫)</option><option value="IN">🌿 進貨 (入庫)</option></select></div>
                     <div><label class="block text-xs font-black text-indigo-400 mb-1 uppercase tracking-widest">往來對象</label><select id="order-entity" class="w-full border-2 p-3 rounded-xl font-bold bg-white"></select></div>
-                    <div><label class="block text-xs font-black text-slate-400 mb-1 uppercase">選取產品</label><select id="order-product-select" class="w-full border-2 p-3 rounded-xl font-bold mb-3 bg-white"></select><button onclick="addToCart()" class="w-full bg-indigo-50 text-indigo-600 py-3 rounded-xl font-black shadow-sm">+ 加入清單</button></div>
+                    <div><label class="block text-xs font-black text-slate-400 mb-1 uppercase tracking-widest">選取產品</label><select id="order-product-select" class="w-full border-2 p-3 rounded-xl font-bold mb-3 bg-white"></select><button onclick="addToCart()" class="w-full bg-indigo-50 text-indigo-600 py-3 rounded-xl font-black shadow-sm">+ 加入清單</button></div>
                 </div>
                 <div class="lg:col-span-8 flex flex-col bg-slate-50 rounded-[2.5rem] p-6 border border-slate-100 overflow-hidden shadow-inner">
                     <div id="cart-items" class="flex-1 overflow-y-auto space-y-3 p-2 custom-scrollbar"></div>
                     <div class="mt-4 pt-4 border-t-2 border-white border-dashed text-right">
                         <span class="text-slate-400 font-bold mr-4">合計總額 (TWD)</span><span class="text-4xl font-black text-indigo-600 font-mono" id="cart-total">$0</span>
-                        <button onclick="submitOrder()" class="w-full mt-6 bg-green-600 text-white py-5 rounded-2xl font-black text-xl shadow-xl hover:bg-green-700 transition-all active:scale-95">確認過帳並列印</button>
+                        <button onclick="submitOrder()" id="order-submit-btn" class="w-full mt-6 bg-green-600 text-white py-5 rounded-2xl font-black text-xl shadow-xl hover:bg-green-700 transition-all active:scale-95">確認過帳並列印</button>
                     </div>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- 其餘 Modal 保持一致並確保字體正確 -->
-    <div id="report-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 backdrop-blur-sm no-print"><div class="bg-white rounded-[2.5rem] p-10 w-full max-w-5xl shadow-2xl overflow-y-auto max-h-[90vh]"><div class="flex justify-between items-center mb-8 border-b pb-4"><h2 class="text-3xl font-black text-slate-800">📊 經營數據分析</h2><button onclick="closeModal('report-modal')" class="text-slate-400 text-4xl">&times;</button></div><div class="grid grid-cols-1 lg:grid-cols-2 gap-10"><div><canvas id="distributionChart"></canvas></div><div id="profit-list" class="space-y-4"></div></div><div class="mt-10 text-center"><button onclick="window.location.href='/api/export/inventory'" class="bg-slate-800 text-white px-10 py-4 rounded-xl font-black shadow-lg">匯出 CSV 盤點清單</button></div></div></div>
+    <!-- 5. 產品新增/編輯 Modal -->
+    <div id="add-product-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 no-print">
+        <div class="bg-white rounded-[2.5rem] p-10 w-full max-w-lg shadow-2xl overflow-y-auto max-h-[90vh] text-sm font-bold">
+            <h2 id="product-modal-title" class="text-3xl font-black mb-6 text-green-900 border-b-4 border-green-50 pb-3 italic">茶品檔案維護</h2>
+            <form id="add-product-form" onsubmit="handleAddProduct(event)" class="grid grid-cols-2 gap-4">
+                <input type="hidden" id="edit-id">
+                <div class="col-span-2"><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">性質類別</label><select id="new-prod-type" class="w-full border-b-2 p-2 font-black focus:border-green-600 outline-none"><option value="成品">📦 分裝成品</option><option value="原料">🌿 原料散茶</option></select></div>
+                <div class="col-span-2"><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">產品全名</label><input type="text" id="new-name" required class="w-full border-b-2 p-2 text-xl font-black outline-none focus:border-green-600"></div>
+                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">SKU 貨號</label><input type="text" id="new-sku" required class="w-full border-b-2 p-2 font-mono outline-none"></div>
+                
+                <!-- 貨架位址 -->
+                <div class="col-span-2 bg-blue-50 p-4 rounded-2xl border border-blue-100">
+                    <label class="block text-xs font-black text-blue-600 uppercase mb-2 tracking-widest">📦 貨架位址設定 (排 A-Z + 格 01-10)</label>
+                    <div class="grid grid-cols-2 gap-4">
+                        <select id="shelf-row" class="border-b-2 border-blue-200 bg-transparent p-2 font-black"></select>
+                        <select id="shelf-slot" class="border-b-2 border-blue-200 bg-transparent p-2 font-black"></select>
+                    </div>
+                </div>
 
+                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">茶種</label><select id="new-category" class="w-full border-b-2 p-2 outline-none font-bold"><option>烏龍茶</option><option>普洱茶</option><option>紅茶</option><option>綠茶</option><option>白茶</option><option>其他</option></select></div>
+                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">產地</label><select id="new-origin" class="w-full border-b-2 p-2 outline-none font-bold"><option>阿里山</option><option>杉林溪</option><option>梨山</option><option>鹿谷</option><option>雲南</option><option>福建</option><option>其他</option></select></div>
+                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">年份</label><input type="number" id="new-vintage" value="2025" class="w-full border-b-2 p-2 font-bold font-mono"></div>
+                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">單位</label><select id="new-unit" class="w-full border-b-2 p-2 outline-none font-bold"><option value="餅">餅</option><option value="磚">磚</option><option value="包">包</option><option value="kg">kg</option><option value="g">g</option></select></div>
+                <div><label class="text-xs font-bold text-indigo-500 uppercase tracking-widest">建議售價</label><input type="number" id="new-price" value="0" class="w-full border-b-2 p-2 font-black text-indigo-600 font-mono"></div>
+                <div><label class="text-xs font-bold text-red-400 uppercase tracking-widest">安全庫存</label><input type="number" id="new-safe-stock" value="10" class="w-full border-b-2 p-2 font-black font-mono"></div>
+                <div class="col-span-2 flex justify-end mt-8 gap-3"><button type="button" onclick="closeModal('add-product-modal')" class="text-slate-400 font-bold px-4">取消</button><button type="submit" id="product-submit-btn" class="bg-green-600 text-white px-10 py-3 rounded-xl font-black shadow-lg">完成存檔</button></div>
+            </form>
+        </div>
+    </div>
+
+    <!-- 6. 稽核紀錄 Modal -->
     <div id="log-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 no-print">
         <div class="bg-white rounded-[3rem] shadow-2xl w-full max-w-6xl max-h-[85vh] overflow-hidden flex flex-col">
-            <div class="p-8 border-b flex justify-between items-center bg-slate-50"><h2 id="log-modal-title" class="text-2xl font-black text-slate-800 tracking-tighter">商品異動稽核日誌</h2><button onclick="closeModal('log-modal')" class="text-slate-400 text-4xl">&times;</button></div>
+            <div class="p-8 border-b flex justify-between items-center bg-slate-50"><h2 id="log-modal-title" class="text-2xl font-black text-slate-800 tracking-tighter italic">商品異動稽核日誌</h2><button onclick="closeModal('log-modal')" class="text-slate-400 text-4xl">&times;</button></div>
             <div class="p-6 overflow-y-auto flex-1 custom-scrollbar">
-                <table class="w-full text-left font-bold text-sm">
+                <table class="w-full text-left font-bold text-sm border-collapse">
                     <thead>
                         <tr class="border-b-2 border-slate-100 text-slate-400 uppercase tracking-widest bg-slate-50">
-                            <th class="py-5 px-3">發生時間</th><th>類型</th><th>往來對象</th><th>單據</th><th class="text-right font-black">變動量</th><th class="text-right">結存庫存</th><th class="text-right">單價</th><th>備註</th>
+                            <th class="py-5 px-3">發生時間</th><th>類型</th><th>往來對象</th><th>單據</th><th class="text-right">變動量</th><th class="text-right">結存庫存</th><th class="text-right">單價</th><th>原因備註</th>
                         </tr>
                     </thead>
                     <tbody id="log-table-body" class="text-slate-700"></tbody>
@@ -467,52 +538,34 @@ async def index():
         </div>
     </div>
 
-    <div id="add-product-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 no-print">
-        <div class="bg-white rounded-[2.5rem] p-10 w-full max-w-lg shadow-2xl overflow-y-auto max-h-[90vh] text-sm">
-            <h2 id="product-modal-title" class="text-3xl font-black mb-6 text-green-900 border-b-4 border-green-50 pb-3">茶品檔案維護</h2>
-            <form id="add-product-form" onsubmit="handleAddProduct(event)" class="grid grid-cols-2 gap-4">
-                <input type="hidden" id="edit-id">
-                <div class="col-span-2"><label class="text-xs font-bold text-slate-400">性質類別</label><select id="new-prod-type" class="w-full border-b-2 p-2 font-bold focus:border-green-600 outline-none"><option value="成品">📦 分裝成品</option><option value="原料">🌿 原料散茶</option></select></div>
-                <div class="col-span-2"><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">產品全名</label><input type="text" id="new-name" required class="w-full border-b-2 p-2 text-xl font-black outline-none focus:border-green-600"></div>
-                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">SKU 貨號</label><input type="text" id="new-sku" required class="w-full border-b-2 p-2 font-mono outline-none"></div>
-                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">茶種</label><select id="new-category" class="w-full border-b-2 p-2 font-bold outline-none"><option>烏龍茶</option><option>普洱茶</option><option>紅茶</option><option>綠茶</option><option>白茶</option><option>其他</option></select></div>
-                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">產地</label><select id="new-origin" class="w-full border-b-2 p-2 font-bold outline-none"><option>阿里山</option><option>杉林溪</option><option>梨山</option><option>鹿谷</option><option>雲南</option><option>福建</option><option>其他</option></select></div>
-                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">年份</label><input type="number" id="new-vintage" value="2025" class="w-full border-b-2 p-2 font-bold"></div>
-                <div><label class="text-xs font-bold text-slate-400 uppercase tracking-widest">單位</label><select id="new-unit" class="w-full border-b-2 p-2 font-bold outline-none"><option value="餅">餅</option><option value="磚">磚</option><option value="包">包</option><option value="kg">kg</option><option value="g">g</option></select></div>
-                <div><label class="text-xs font-bold text-indigo-500 uppercase tracking-widest">建議售價</label><input type="number" id="new-price" value="0" class="w-full border-b-2 p-2 font-black text-indigo-600"></div>
-                <div><label class="text-xs font-bold text-red-400 uppercase tracking-widest">安全庫存</label><input type="number" id="new-safe-stock" value="10" class="w-full border-b-2 p-2 font-bold"></div>
-                <div class="col-span-2 flex justify-end mt-8 gap-3"><button type="button" onclick="closeModal('add-product-modal')" class="text-slate-400 font-bold px-4">取消</button><button type="submit" id="product-submit-btn" class="bg-green-600 text-white px-10 py-3 rounded-xl font-black shadow-lg hover:bg-green-700">完成存檔</button></div>
-            </form>
-        </div>
-    </div>
-
-    <div id="entity-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 no-print">
-        <div class="bg-white rounded-[2.5rem] p-10 w-full max-w-4xl shadow-2xl flex flex-col max-h-[85vh]">
-            <div class="flex justify-between items-center mb-6 border-b pb-4"><h2 class="text-2xl font-black text-indigo-900 tracking-tighter">👥 往來對象資料庫</h2><button onclick="closeModal('entity-modal')" class="text-slate-400 text-4xl">&times;</button></div>
-            <div class="grid grid-cols-1 lg:grid-cols-3 gap-8 overflow-hidden text-sm">
-                <div class="bg-slate-50 p-6 rounded-3xl border border-slate-100 shadow-inner"><h3 class="font-bold mb-4 text-slate-500">新增對象</h3><form onsubmit="handleEntityAdd(event)" class="space-y-4"><select id="ent-type" class="w-full border p-3 rounded-xl font-bold bg-white"><option value="SUPPLIER">🌿 供應商</option><option value="CUSTOMER">🛒 客戶</option></select><input type="text" id="ent-name" required placeholder="名稱/公司名" class="w-full border p-3 rounded-xl"><input type="text" id="ent-contact" placeholder="聯絡人" class="w-full border p-3 rounded-xl"><input type="text" id="ent-phone" placeholder="電話" class="w-full border p-3 rounded-xl"><input type="text" id="ent-address" placeholder="地址" class="w-full border p-3 rounded-xl"><button type="submit" class="w-full bg-indigo-600 text-white py-3 rounded-xl font-bold shadow-lg">建立對象</button></form></div>
-                <div class="lg:col-span-2 overflow-y-auto custom-scrollbar"><table class="w-full text-left font-bold"><thead class="sticky top-0 bg-white border-b"><tr class="text-slate-400"><th class="py-3">類型</th><th>名稱</th><th>聯絡人</th><th>電話</th></tr></thead><tbody id="entity-table-body"></tbody></table></div>
-            </div>
-        </div>
-    </div>
-
-    <div id="transform-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 backdrop-blur-sm no-print">
-        <div class="bg-white rounded-[2.5rem] p-10 w-full max-w-2xl shadow-2xl text-sm">
-            <h2 class="text-2xl font-black text-indigo-900 border-b-4 border-indigo-50 pb-3 mb-6 tracking-tighter italic">🧪 茶品分裝加工流程</h2>
-            <form onsubmit="handleTransform(event)" class="space-y-6">
-                <div class="grid grid-cols-2 gap-6">
-                    <div class="bg-red-50 p-6 rounded-3xl border border-red-100 text-center"><label class="block text-xs font-black text-red-700 mb-2 uppercase">原料來源 (消耗庫存)</label><select id="trans-source-id" required class="w-full border p-2 rounded-xl mb-4 font-bold" onchange="updateTransUnit('source')"></select><input type="number" id="trans-source-qty" step="0.01" required placeholder="消耗重量" class="w-full border p-2 rounded-xl font-black text-center shadow-inner"><span id="trans-source-unit" class="text-[10px] text-red-400 font-black block mt-2 italic uppercase"></span></div>
-                    <div class="bg-green-50 p-6 rounded-3xl border border-green-100 text-center"><label class="block text-xs font-black text-green-700 mb-2 uppercase">成品目標 (產出數量)</label><select id="trans-target-id" required class="w-full border p-2 rounded-xl mb-4 font-bold" onchange="updateTransUnit('target')"></select><input type="number" id="trans-target-qty" step="0.01" required placeholder="產出數量" class="w-full border p-2 rounded-xl font-black text-center shadow-inner"><span id="trans-target-unit" class="text-[10px] text-green-400 font-black block mt-2 italic uppercase"></span></div>
-                </div>
-                <div class="flex justify-end gap-3"><button type="button" onclick="closeModal('transform-modal')" class="text-slate-400 font-bold px-4">取消</button><button type="submit" class="bg-indigo-600 text-white px-12 py-3 rounded-xl font-black shadow-lg hover:bg-indigo-700 transition-all">確認分裝</button></div>
-            </form>
-        </div>
-    </div>
+    <!-- 其餘報表、對象、分裝 Modal (略，功能保留) -->
+    <div id="report-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 no-print"><div class="bg-white rounded-[2.5rem] p-10 w-full max-w-5xl shadow-2xl overflow-y-auto max-h-[90vh]"><div class="flex justify-between items-center mb-8 border-b pb-4"><h2 class="text-3xl font-black">📊 數據分析</h2><button onclick="closeModal('report-modal')" class="text-slate-400 text-4xl">&times;</button></div><div class="grid grid-cols-1 lg:grid-cols-2 gap-10"><div><canvas id="distributionChart"></canvas></div><div id="profit-list" class="space-y-4"></div></div><div class="mt-8 text-center"><button onclick="window.location.href='/api/export/inventory'" class="bg-slate-800 text-white px-10 py-4 rounded-xl font-black shadow-lg">匯出 CSV 盤點清單</button></div></div></div>
+    <div id="entity-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 no-print"><div class="bg-white rounded-[2.5rem] p-10 w-full max-w-4xl shadow-2xl flex flex-col max-h-[85vh] text-sm"><div class="flex justify-between items-center mb-6 border-b pb-4"><h2 class="text-2xl font-black text-indigo-900 tracking-tighter italic">👥 往來對象管理</h2><button onclick="closeModal('entity-modal')" class="text-slate-400 text-4xl">&times;</button></div><div class="grid grid-cols-1 lg:grid-cols-3 gap-8 overflow-hidden"><div class="bg-slate-50 p-6 rounded-3xl border border-slate-100 shadow-inner"><h3 class="font-bold mb-4">新增對象</h3><form onsubmit="handleEntityAdd(event)" class="space-y-4"><select id="ent-type" class="w-full border p-3 rounded-xl font-bold bg-white"><option value="SUPPLIER">🌿 供應商</option><option value="CUSTOMER">🛒 客戶</option></select><input type="text" id="ent-name" required placeholder="名稱" class="w-full border p-3 rounded-xl"><input type="text" id="ent-contact" placeholder="聯絡人" class="w-full border p-3 rounded-xl"><input type="text" id="ent-phone" placeholder="電話" class="w-full border p-3 rounded-xl"><input type="text" id="ent-address" placeholder="地址" class="w-full border p-3 rounded-xl"><button type="submit" class="w-full bg-indigo-600 text-white py-3 rounded-xl font-bold shadow-lg">建立對象</button></form></div><div class="lg:col-span-2 overflow-y-auto custom-scrollbar"><table class="w-full text-left font-bold border-collapse"><thead class="sticky top-0 bg-white border-b"><tr class="text-slate-400"><th class="py-3">類型</th><th>名稱</th><th>聯絡人</th><th>電話</th></tr></thead><tbody id="entity-table-body"></tbody></table></div></div></div></div>
+    <div id="transform-modal" class="hidden fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 backdrop-blur-sm no-print"><div class="bg-white rounded-[2.5rem] p-10 w-full max-w-2xl shadow-2xl text-sm font-bold"><h2 class="text-2xl font-black text-indigo-900 border-b-4 border-indigo-50 pb-3 mb-6 italic">🧪 茶品分裝加工</h2><form onsubmit="handleTransform(event)" class="space-y-6"><div class="grid grid-cols-2 gap-6"><div class="bg-red-50 p-6 rounded-3xl border border-red-100 text-center"><label class="block text-xs font-black text-red-700 mb-2 uppercase">消耗原料</label><select id="trans-source-id" required class="w-full border p-2 rounded-xl mb-4 font-bold" onchange="updateTransUnit('source')"></select><input type="number" id="trans-source-qty" step="0.01" required placeholder="重量" class="w-full border p-2 rounded-xl font-black text-center shadow-inner"><span id="trans-source-unit" class="text-[10px] text-red-400 font-black block mt-2"></span></div><div class="bg-green-50 p-6 rounded-3xl border border-green-100 text-center"><label class="block text-xs font-black text-green-700 mb-2 uppercase">產出目標</label><select id="trans-target-id" required class="w-full border p-2 rounded-xl mb-4 font-bold" onchange="updateTransUnit('target')"></select><input type="number" id="trans-target-qty" step="0.01" required placeholder="數量" class="w-full border p-2 rounded-xl font-black text-center shadow-inner"><span id="trans-target-unit" class="text-[10px] text-green-400 font-black block mt-2"></span></div></div><div class="flex justify-end gap-3"><button type="button" onclick="closeModal('transform-modal')" class="text-slate-400 font-bold px-4">取消</button><button type="submit" class="bg-indigo-600 text-white px-12 py-3 rounded-xl font-black shadow-lg">執行分裝</button></div></form></div></div>
 
     <script>
         let allProducts = []; let allEntities = []; let orderCart = []; let distChart = null;
 
-        async function init() { await fetchEntities(); await fetchProducts(); }
+        async function init() { 
+            setupShelfSelectors();
+            await fetchEntities(); 
+            await fetchProducts(); 
+        }
+
+        function setupShelfSelectors() {
+            const rowSel = document.getElementById('shelf-row');
+            const slotSel = document.getElementById('shelf-slot');
+            if (!rowSel) return;
+            rowSel.innerHTML = ""; slotSel.innerHTML = "";
+            for (let i = 0; i < 26; i++) {
+                const char = String.fromCharCode(65 + i);
+                rowSel.innerHTML += `<option value="${char}">第 ${char} 排 (Row)</option>`;
+            }
+            for (let i = 1; i <= 10; i++) {
+                const num = i.toString().padStart(2, '0');
+                slotSel.innerHTML += `<option value="${num}">第 ${num} 格 (Slot)</option>`;
+            }
+        }
 
         async function fetchProducts() {
             const res = await fetch('/api/products'); allProducts = await res.json();
@@ -526,7 +579,7 @@ async def index():
                     <td class="py-4 px-1"><span class="${e.type === 'SUPPLIER' ? 'bg-orange-100 text-orange-600' : 'bg-blue-100 text-blue-600'} px-3 py-1 rounded-lg text-[10px] font-black">${e.type === 'SUPPLIER' ? '供應商' : '客戶'}</span></td>
                     <td class="font-bold text-slate-700">${e.name}</td>
                     <td class="text-slate-500 font-bold">${e.contact_person || '-'}</td>
-                    <td class="font-mono text-slate-400">${e.phone || '-'}</td>
+                    <td class="font-mono text-slate-400 font-bold">${e.phone || '-'}</td>
                 </tr>`).join('');
             refreshOrderEntities();
         }
@@ -547,22 +600,74 @@ async def index():
                 options: { plugins: { legend: { position: 'bottom', labels: { font: { weight: 'bold' } } } } }
             });
             const sorted = [...allProducts].filter(p => p.prod_type === '成品').map(p => ({...p, margin: p.price - p.avg_cost})).sort((a,b) => b.margin - a.margin).slice(0, 5);
-            document.getElementById('profit-list').innerHTML = sorted.map(p => `<div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex justify-between items-center"><div><p class="text-[10px] font-black text-slate-300">#${p.sku}</p><p class="font-black text-sm text-slate-700">${p.name}</p></div><p class="text-lg font-black text-green-700 font-mono">$${p.margin.toFixed(1)}</p></div>`).join('') || '<p class="text-center opacity-30 italic">無足夠分析數據</p>';
+            document.getElementById('profit-list').innerHTML = sorted.map(p => `<div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex justify-between items-center"><div><p class="text-[10px] font-black text-slate-300">#${p.sku}</p><p class="font-black text-sm text-slate-700">${p.name}</p></div><p class="text-lg font-black text-green-700 font-mono font-bold">$${p.margin.toFixed(1)}</p></div>`).join('') || '<p class="text-center opacity-30 italic">分析數據中</p>';
         }
 
         function renderProducts(prods) {
             const container = document.getElementById('product-list');
-            if (prods.length === 0) { container.innerHTML = '<div class="col-span-full py-20 text-center text-slate-300 font-black italic opacity-50"><p class="text-7xl mb-4">🍵</p><p class="text-2xl">倉庫目前尚無茶品資料</p></div>'; return; }
+            if (prods.length === 0) { container.innerHTML = '<div class="col-span-full py-20 text-center text-slate-300 font-black italic opacity-50"><p class="text-7xl mb-4">🍵</p><p class="text-2xl font-black">倉庫目前尚無茶品資料</p></div>'; return; }
             container.innerHTML = prods.map(p => {
                 const low = p.current_stock <= p.safe_stock;
                 const tColor = p.prod_type === '原料' ? 'bg-orange-50 text-orange-600 border-orange-100' : 'bg-blue-50 text-blue-600 border-blue-100';
-                return `<div class="bg-white rounded-[2.5rem] shadow-xl hover:shadow-2xl transition-all duration-500 p-8 border-t-[12px] ${low ? 'border-red-500' : 'border-green-600'} flex flex-col justify-between overflow-hidden group"><div><div class="flex justify-between mb-4"><div class="flex-1"><span class="bg-slate-100 text-slate-400 px-3 py-1 rounded-xl text-[10px] font-mono font-black border">#${p.sku}</span><span class="${tColor} px-3 py-1 rounded-xl text-[10px] font-black border ml-2 uppercase italic">${p.prod_type}</span><h3 class="text-2xl font-black text-slate-900 mt-2 group-hover:text-green-800 transition">${p.name}</h3><p class="text-xs text-slate-400 font-bold mt-1">${p.category} · ${p.vintage}年 · ${p.origin}</p></div><button onclick="openEditModal(${p.id})" class="p-3 text-slate-300 hover:text-indigo-600 transition hover:bg-indigo-50 rounded-2xl"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path></svg></button></div><div class="grid grid-cols-2 gap-4 bg-slate-50 p-6 rounded-[2rem] border mb-4 shadow-inner"><div><p class="text-[9px] font-black text-slate-400 uppercase tracking-widest">現有庫存量</p><p class="text-3xl font-black font-mono ${low?'text-red-600':'text-slate-800'}">${p.current_stock.toLocaleString()}<span class="text-xs font-normal opacity-40 ml-1 italic">${p.base_unit}</span></p></div><div class="text-right border-l pl-5 border-slate-200"><p class="text-[9px] font-black text-slate-400 uppercase tracking-widest">平均成本</p><p class="text-xl font-mono font-black text-indigo-700">$${p.avg_cost.toFixed(1)}</p></div></div></div><button onclick="viewLogs(${p.id}, '${p.name}')" class="mt-6 pt-4 border-t border-dashed text-sm font-black text-slate-400 hover:text-green-600 text-left transition-all active:scale-95">🔍 檢視稽核明細</button></div>`;
+                return `<div class="bg-white rounded-[2.5rem] shadow-xl hover:shadow-2xl transition-all duration-500 p-8 border-t-[12px] ${low ? 'border-red-500' : 'border-green-600'} flex flex-col justify-between overflow-hidden group relative">
+                    ${low ? '<div class="absolute -right-12 top-6 bg-red-500 text-white text-[10px] font-black py-1 px-12 rotate-45 shadow-lg animate-pulse tracking-widest">補貨</div>' : ''}
+                    <div>
+                        <div class="flex justify-between mb-4">
+                            <div class="flex-1">
+                                <div class="flex items-center gap-2 mb-3">
+                                    <span class="bg-slate-100 text-slate-400 px-3 py-1 rounded-xl text-[10px] font-mono font-black border">#${p.sku}</span>
+                                    <span class="${tColor} px-3 py-1 rounded-xl text-[10px] font-black border uppercase italic tracking-widest">${p.prod_type}</span>
+                                    <span class="bg-indigo-600 text-white px-3 py-1 rounded-xl text-[10px] font-black border uppercase shadow-sm tracking-widest font-mono">${p.location || 'N/A'}</span>
+                                </div>
+                                <h3 class="text-2xl font-black text-slate-900 mt-2 group-hover:text-green-800 transition tracking-tighter">${p.name}</h3>
+                                <p class="text-xs text-slate-400 font-bold mt-1 uppercase italic">${p.category} · ${p.vintage}年 · ${p.origin}</p>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-4 bg-slate-50 p-6 rounded-[2rem] border mb-4 shadow-inner">
+                            <div><p class="text-[9px] font-black text-slate-400 uppercase tracking-widest">現有庫存量</p><p class="text-3xl font-black font-mono ${low?'text-red-600':'text-slate-800'}">${p.current_stock.toLocaleString()}<span class="text-xs font-normal opacity-40 ml-1 italic font-sans">${p.base_unit}</span></p></div>
+                            <div class="text-right border-l pl-5 border-slate-200"><p class="text-[9px] font-black text-slate-400 uppercase tracking-widest">平均成本</p><p class="text-xl font-mono font-black text-indigo-700 tracking-tighter">$${p.avg_cost.toFixed(1)}</p></div>
+                        </div>
+                        
+                        <div class="flex gap-2 mb-4">
+                            <button onclick="quickOrder(${p.id}, 'IN')" class="flex-1 bg-green-50 text-green-600 py-2.5 rounded-xl font-black text-xs hover:bg-green-600 hover:text-white transition-all shadow-sm">快速進貨</button>
+                            <button onclick="quickOrder(${p.id}, 'OUT')" class="flex-1 bg-red-50 text-red-600 py-2.5 rounded-xl font-black text-xs hover:bg-red-600 hover:text-white transition-all shadow-sm">快速銷貨</button>
+                        </div>
+                    </div>
+                    <div class="flex flex-col gap-2 pt-2 border-t border-dashed border-slate-100">
+                        <button onclick="openEditModal(${p.id})" class="w-full text-sm font-black text-indigo-400 hover:text-indigo-600 text-left transition-all active:scale-95 uppercase tracking-widest">✏️ 編輯茶品資料 (艙位)</button>
+                        <button onclick="viewLogs(${p.id}, '${p.name}')" class="w-full text-sm font-black text-slate-400 hover:text-green-600 text-left transition-all active:scale-95 uppercase tracking-widest italic">🔍 檢視稽核明細</button>
+                    </div>
+                </div>`;
             }).join('');
+        }
+
+        function quickOrder(pid, type) {
+            document.getElementById('editing-order-id').value = '';
+            orderCart = []; 
+            const prod = allProducts.find(x => x.id == pid);
+            orderCart.push({ product_id: prod.id, name: prod.name, sku: prod.sku, unit: prod.base_unit, qty: 1, unit_price: prod.price || 0 });
+            document.getElementById('order-type').value = type;
+            refreshOrderEntities();
+            renderCart();
+            showModal('order-modal');
         }
 
         async function refreshOrderHistory() {
             const res = await fetch('/api/orders'); const data = await res.json();
-            document.getElementById('history-table-body').innerHTML = data.map(o => `<tr class="border-b border-slate-50 hover:bg-slate-50 transition"><td class="py-6 px-4 font-mono text-[10px] text-slate-400 font-bold">${new Date(o.created_at).toLocaleString()}</td><td class="font-mono text-indigo-600 font-black">${o.id}</td><td><span class="px-2 py-0.5 rounded text-[10px] font-black ${o.type==='IN'?'bg-orange-100 text-orange-600 border border-orange-200':'bg-blue-100 text-blue-600 border border-blue-200'}">${o.type==='IN'?'採購進貨':'銷售單據'}</span></td><td class="font-black text-slate-700">${o.entity_name || '-'}</td><td class="text-right font-black font-mono text-indigo-700 px-4 text-lg">$${o.total_amount.toLocaleString()}</td><td><span class="px-2 py-1 rounded text-[10px] font-black ${o.status==='ACTIVE'?'text-green-500':'text-red-400 line-through opacity-50'}">${o.status==='ACTIVE'?'生效中':'已作廢'}</span></td><td class="text-center flex justify-center gap-2 py-4"><button onclick="printOrder('${o.id}')" class="bg-white border-2 border-slate-100 hover:border-slate-300 p-2 rounded-xl shadow-sm transition-all" title="列印 PDF 單據">🖨️</button>${o.status==='ACTIVE'?`<button onclick="voidOrder('${o.id}')" class="text-red-400 hover:bg-red-600 hover:text-white transition-all font-black text-xs border border-red-100 px-4 py-2 rounded-xl">作廢</button>`:'-'}</td></tr>`).join('');
+            document.getElementById('history-table-body').innerHTML = data.map(o => `
+                <tr class="border-b border-slate-50 hover:bg-slate-50 transition">
+                    <td class="py-6 px-4 font-mono text-[10px] text-slate-400 font-bold tracking-tighter">${new Date(o.created_at).toLocaleString()}</td>
+                    <td class="font-mono text-indigo-600 font-black tracking-tighter text-sm">${o.id}</td>
+                    <td><span class="px-3 py-1 rounded-lg text-[10px] font-black tracking-widest ${o.type==='IN'?'bg-orange-100 text-orange-600 border border-orange-200':'bg-blue-100 text-blue-600 border border-blue-200'}">${o.type==='IN'?'進貨單':'銷貨單'}</span></td>
+                    <td class="font-black text-slate-700 text-sm">${o.entity_name || '未指定'}</td>
+                    <td class="text-right font-black font-mono text-indigo-700 px-4 text-lg font-bold font-mono">$${o.total_amount.toLocaleString()}</td>
+                    <td><span class="px-2 py-1 rounded text-[10px] font-black tracking-widest ${o.status==='ACTIVE'?'text-green-500':'text-red-400 line-through opacity-50'}">${o.status==='ACTIVE'?'有效':'作廢'}</span></td>
+                    <td class="text-center flex justify-center gap-2 py-4">
+                        <button onclick="printOrder('${o.id}')" class="bg-white border-2 border-slate-100 hover:border-slate-300 p-2 rounded-xl shadow-sm transition-all" title="列印 PDF">🖨️</button>
+                        ${o.status==='ACTIVE' ? `<button onclick="editOrder('${o.id}')" class="bg-indigo-50 text-indigo-600 p-2 rounded-xl border border-indigo-100 hover:bg-indigo-600 hover:text-white transition-all" title="編輯單據">✏️</button>` : ''}
+                        ${o.status==='ACTIVE' ? `<button onclick="voidOrder('${o.id}')" class="text-red-400 hover:bg-red-600 hover:text-white transition-all font-black text-xs border border-red-100 px-4 py-2 rounded-xl">作廢</button>` : ''}
+                    </td>
+                </tr>`).join('');
         }
 
         async function printOrder(orderId) {
@@ -574,46 +679,99 @@ async def index():
             document.getElementById('print-entity-phone').innerText = '電話: ' + (o.entity_phone || '-');
             document.getElementById('print-entity-address').innerText = '地址: ' + (o.entity_address || '-');
             document.getElementById('print-order-type').innerText = o.type === 'IN' ? '採購進貨單 (PO)' : '銷貨出庫單 (SO)';
-            document.getElementById('print-order-status').innerText = o.status === 'VOIDED' ? '[ 此單據已作廢 - VOIDED ]' : '';
-            document.getElementById('print-items-body').innerHTML = items.map(i => `<tr class="border-b border-slate-100"><td class="py-4 px-2 font-mono font-bold text-xs">${i.product_sku}</td><td class="py-4 px-2 font-black">${i.product_name}<br><span class="text-[10px] text-slate-400 font-normal">${i.vintage}年 · ${i.origin}</span></td><td class="py-4 px-2 text-right font-black font-mono">${i.qty}</td><td class="py-4 px-2 text-right font-bold">${i.base_unit}</td><td class="py-4 px-2 text-right font-mono">$${i.unit_price.toFixed(1)}</td><td class="py-4 px-2 text-right font-mono font-black text-lg">$${(i.qty * i.unit_price).toFixed(1)}</td></tr>`).join('');
+            document.getElementById('print-order-status').innerText = o.status === 'VOIDED' ? '[ 已作廢 ]' : '';
+            document.getElementById('print-items-body').innerHTML = items.map(i => `
+                <tr class="border-b border-slate-100"><td class="py-4 px-2 font-mono text-indigo-600 font-black">${i.shelf_location || '--'}</td><td class="py-4 px-2 font-black">${i.product_name}<br><span class="text-[10px] text-slate-400 font-normal">#${i.product_sku} · ${i.vintage}年 · ${i.origin}</span></td><td class="py-4 px-2 text-right font-black font-mono">${i.qty}</td><td class="py-4 px-2 text-right font-bold italic opacity-50">${i.base_unit}</td><td class="py-4 px-2 text-right font-mono tracking-tighter text-sm font-bold">$${i.unit_price.toFixed(1)}</td><td class="py-4 px-2 text-right font-mono font-black text-lg">$${(i.qty * i.unit_price).toFixed(1)}</td></tr>`).join('');
             document.getElementById('print-total').innerText = '$' + o.total_amount.toLocaleString();
-            
-            const ps = document.getElementById('print-section');
-            ps.style.display = 'block';
-            window.print();
-            ps.style.display = 'none';
+            const ps = document.getElementById('print-section'); ps.style.display = 'block'; window.print(); ps.style.display = 'none';
         }
 
         function showModal(id) { document.getElementById(id).classList.remove('hidden'); if(id==='history-modal') refreshOrderHistory(); }
-        function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+        function closeModal(id) { 
+            document.getElementById(id).classList.add('hidden'); 
+            if(id==='order-modal') { 
+                orderCart = []; document.getElementById('editing-order-id').value = ''; 
+                document.getElementById('order-modal-title').innerText = "📦 開立交易單據";
+                document.getElementById('order-submit-btn').innerText = "確認過帳並列印";
+                document.getElementById('order-type').disabled = false;
+            }
+            if(id==='add-product-modal') {
+                document.getElementById('add-product-form').reset();
+                document.getElementById('edit-id').value = '';
+                document.getElementById('product-modal-title').innerText = "茶品資料管理";
+                setupShelfSelectors();
+            }
+        }
+
+        async function openNewOrderModal() {
+            document.getElementById('editing-order-id').value = '';
+            orderCart = []; renderCart();
+            showModal('order-modal');
+        }
+
+        async function editOrder(orderId) {
+            const res = await fetch(`/api/orders/${orderId}`); const data = await res.json();
+            const o = data.order; const items = data.items;
+            document.getElementById('editing-order-id').value = orderId;
+            document.getElementById('order-modal-title').innerText = `✏️ 修改單據 ${orderId}`;
+            document.getElementById('order-submit-btn').innerText = "儲存修改並更新庫存";
+            document.getElementById('order-type').value = o.type;
+            document.getElementById('order-type').disabled = true;
+            refreshOrderEntities();
+            document.getElementById('order-entity').value = o.entity_id;
+            orderCart = items.map(i => ({ product_id: i.product_id, name: i.product_name, sku: i.product_sku, unit: i.base_unit, qty: i.qty, unit_price: i.unit_price }));
+            renderCart(); closeModal('history-modal'); showModal('order-modal');
+        }
 
         async function handleAddProduct(e) {
             e.preventDefault(); const id = document.getElementById('edit-id').value;
-            const data = { sku: document.getElementById('new-sku').value, name: document.getElementById('new-name').value, category: document.getElementById('new-category').value, origin: document.getElementById('new-origin').value, vintage: parseInt(document.getElementById('new-vintage').value || 2025), base_unit: document.getElementById('new-unit').value, price: parseFloat(document.getElementById('new-price').value || 0), location: '倉庫', safe_stock: parseFloat(document.getElementById('new-safe-stock').value || 10), prod_type: document.getElementById('new-prod-type').value };
+            const loc = document.getElementById('shelf-row').value + document.getElementById('shelf-slot').value;
+            const data = { 
+                sku: document.getElementById('new-sku').value, name: document.getElementById('new-name').value, 
+                category: document.getElementById('new-category').value, origin: document.getElementById('new-origin').value, 
+                vintage: parseInt(document.getElementById('new-vintage').value || 2025), base_unit: document.getElementById('new-unit').value, 
+                price: parseFloat(document.getElementById('new-price').value || 0), location: loc, 
+                safe_stock: parseFloat(document.getElementById('new-safe-stock').value || 10), prod_type: document.getElementById('new-prod-type').value 
+            };
             const res = await fetch(id ? `/api/products/${id}` : '/api/products', { method: id ? 'PUT' : 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
-            if (res.ok) { fetchProducts(); closeModal('add-product-modal'); e.target.reset(); document.getElementById('edit-id').value = ''; }
+            if (res.ok) { fetchProducts(); closeModal('add-product-modal'); }
         }
 
         function openEditModal(id) {
             const p = allProducts.find(x => x.id == id);
-            document.getElementById('edit-id').value = p.id; document.getElementById('new-name').value = p.name;
-            document.getElementById('new-sku').value = p.sku; document.getElementById('new-unit').value = p.base_unit;
-            document.getElementById('new-price').value = p.price; document.getElementById('new-safe-stock').value = p.safe_stock;
-            document.getElementById('new-prod-type').value = p.prod_type;
-            document.getElementById('product-modal-title').innerText = "✏️ 編輯茶品資料"; showModal('add-product-modal');
+            document.getElementById('edit-id').value = p.id; 
+            document.getElementById('new-name').value = p.name;
+            document.getElementById('new-sku').value = p.sku; 
+            document.getElementById('new-unit').value = p.base_unit;
+            document.getElementById('new-price').value = p.price; 
+            document.getElementById('new-safe-stock').value = p.safe_stock;
+            document.getElementById('new-prod-type').value = p.prod_type; 
+            document.getElementById('new-category').value = p.category;
+            document.getElementById('new-origin').value = p.origin; 
+            document.getElementById('new-vintage').value = p.vintage;
+            if(p.location && p.location.length >= 3) {
+                document.getElementById('shelf-row').value = p.location.substring(0, 1);
+                document.getElementById('shelf-slot').value = p.location.substring(1);
+            }
+            document.getElementById('product-modal-title').innerText = "✏️ 編輯茶品資料 (修改艙位)"; 
+            showModal('add-product-modal');
         }
 
-        async function deleteProduct(id, name) { if(!confirm(`確定要刪除 [${name}] 嗎？`)) return; const res = await fetch(`/api/products/${id}`, { method: 'DELETE' }); if (!res.ok) alert("已有歷史交易連結，不可刪除品項以維護審計完整性。"); else fetchProducts(); }
+        async function deleteProduct(id, name) { if(!confirm(`確定要刪除 [${name}] 嗎？`)) return; const res = await fetch(`/api/products/${id}`, { method: 'DELETE' }); if (!res.ok) alert("已有歷史交易連結，不可刪除品項。"); else fetchProducts(); }
 
         function refreshOrderEntities() {
             const type = document.getElementById('order-type').value;
             const targetType = type === 'IN' ? 'SUPPLIER' : 'CUSTOMER';
-            document.getElementById('order-entity').innerHTML = allEntities.filter(e => e.type === targetType).map(e => `<option value="${e.id}">${e.name}</option>`).join('') || '<option value="">請先建立往來對象</option>';
+            const select = document.getElementById('order-entity');
+            if (select) {
+                select.innerHTML = allEntities.filter(e => e.type === targetType).map(e => `<option value="${e.id}">${e.name}</option>`).join('') || '<option value="">請先建立對象</option>';
+            }
         }
 
         function renderProductSelects() {
-            const opts = allProducts.map(p => `<option value="${p.id}">${p.sku} - ${p.name} (存: ${p.current_stock})</option>`).join('');
-            document.getElementById('order-product-select').innerHTML = '<option value="">選取茶品...</option>' + opts;
+            const select = document.getElementById('order-product-select');
+            if (!select) return;
+            select.innerHTML = '<option value="">選取茶品...</option>' + allProducts.map(p => `<option value="${p.id}">${p.sku} - ${p.name} (存: ${p.current_stock})</option>`).join('');
             document.getElementById('trans-source-id').innerHTML = '<option value="">原料來源...</option>' + allProducts.filter(p => p.prod_type==='原料').map(p => `<option value="${p.id}" data-unit="${p.base_unit}">${p.sku} - ${p.name}</option>`).join('');
             document.getElementById('trans-target-id').innerHTML = '<option value="">成品目標...</option>' + allProducts.filter(p => p.prod_type==='成品').map(p => `<option value="${p.id}" data-unit="${p.base_unit}">${p.sku} - ${p.name}</option>`).join('');
         }
@@ -629,8 +787,8 @@ async def index():
             let total = 0;
             document.getElementById('cart-items').innerHTML = orderCart.map(i => {
                 total += i.qty * i.unit_price;
-                return `<div class="bg-white p-5 rounded-[1.5rem] flex items-center gap-4 border border-slate-200 shadow-sm hover:border-indigo-200 transition-colors"><div class="flex-1 font-bold text-sm"><p class="text-[10px] text-slate-300 font-black">#${i.sku}</p><p class="text-slate-700">${i.name}</p></div><div class="flex items-center gap-2"><input type="number" value="${i.qty}" onchange="updateCart(${i.product_id},'qty',this.value)" class="w-20 border-2 border-slate-100 rounded-xl p-2 font-mono text-center font-black outline-none focus:border-green-500"><span class="text-xs text-slate-400 font-bold w-6">${i.unit}</span></div><div class="flex items-center gap-2"><span class="text-[10px] font-black text-slate-400">$</span><input type="number" value="${i.unit_price}" onchange="updateCart(${i.product_id},'unit_price',this.value)" class="w-28 border-2 border-slate-100 rounded-xl p-2 font-mono text-indigo-600 text-right font-black outline-none focus:border-indigo-500"></div><button onclick="orderCart=orderCart.filter(x=>x.product_id!=${i.product_id});renderCart();" class="text-red-300 hover:text-red-500 font-bold px-3 transition-all">✕</button></div>`;
-            }).join('') || '<div class="text-center py-20 opacity-20 italic font-black text-2xl">品項清單目前空白</div>';
+                return `<div class="bg-white p-5 rounded-[1.5rem] flex items-center gap-4 border border-slate-200 shadow-sm"><div class="flex-1 font-bold text-sm"><p class="text-[10px] text-slate-300 font-black">#${i.sku}</p><p class="tracking-tighter">${i.name}</p></div><input type="number" value="${i.qty}" onchange="updateCart(${i.product_id},'qty',this.value)" class="w-20 border rounded p-2 text-center font-bold font-mono"><span class="text-xs text-slate-400 font-bold">${i.unit}</span><input type="number" value="${i.unit_price}" onchange="updateCart(${i.product_id},'unit_price',this.value)" class="w-28 border rounded p-2 text-indigo-600 text-right font-black font-mono"><button onclick="orderCart=orderCart.filter(x=>x.product_id!=${i.product_id});renderCart();" class="text-red-300 hover:text-red-500 font-bold px-3 transition-all">✕</button></div>`;
+            }).join('') || '<div class="text-center py-20 opacity-20 italic font-black text-2xl">單據清單目前空白</div>';
             document.getElementById('cart-total').innerText = `$${total.toLocaleString()}`;
         }
 
@@ -638,23 +796,20 @@ async def index():
 
         async function submitOrder() {
             if(orderCart.length===0) return;
-            const data = { type: document.getElementById('order-type').value, entity_id: parseInt(document.getElementById('order-entity').value), items: orderCart.map(x => ({product_id: x.product_id, qty: x.qty, unit_price: x.unit_price})), note: "OMS 單據自動過帳" };
-            const res = await fetch('/api/orders', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
-            if (res.ok) { 
-                const resData = await res.json();
-                alert(`單據 ${resData.order_no} 已成功建立並完成庫存扣抵。`); 
-                orderCart = []; closeModal('order-modal'); fetchProducts(); 
-            } else { const err = await res.json(); alert(err.detail); }
+            const editingId = document.getElementById('editing-order-id').value;
+            const data = { type: document.getElementById('order-type').value, entity_id: parseInt(document.getElementById('order-entity').value), items: orderCart.map(x => ({product_id: x.product_id, qty: x.qty, unit_price: x.unit_price})), note: editingId ? "修改單據過帳" : "單據過帳" };
+            const res = await fetch(editingId ? `/api/orders/${editingId}` : '/api/orders', { method: editingId ? 'PUT' : 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
+            if (res.ok) { alert(editingId ? "單據更新成功" : "單據已過帳並同步庫存"); orderCart = []; closeModal('order-modal'); fetchProducts(); } else { const err = await res.json(); alert(err.detail); }
         }
 
-        async function voidOrder(id) { if(!confirm(`重大操作警告：確定要「作廢」單據 ${id} 嗎？\\n這將自動執行反向沖銷庫存與帳務紀錄。`)) return; const res = await fetch(`/api/orders/${id}/void`, { method: 'POST' }); if (res.ok) { alert("單據沖銷作業已完成"); refreshOrderHistory(); fetchProducts(); } else { const err = await res.json(); alert(err.detail); } }
+        async function voidOrder(id) { if(!confirm(`重大操作警告：確定要「作廢」單據 ${id} 嗎？`)) return; const res = await fetch(`/api/orders/${id}/void`, { method: 'POST' }); if (res.ok) { alert("沖銷成功"); refreshOrderHistory(); fetchProducts(); } }
 
         function openTransformModal() { renderProductSelects(); showModal('transform-modal'); }
         function updateTransUnit(t) { const s = document.getElementById(`trans-${t}-id`); document.getElementById(`trans-${t}-unit`).innerText = s.options[s.selectedIndex]?.dataset.unit || ''; }
         async function handleTransform(e) {
-            e.preventDefault(); const data = { source_id: parseInt(document.getElementById('trans-source-id').value), target_id: parseInt(document.getElementById('trans-target-id').value), source_qty: parseFloat(document.getElementById('trans-source-qty').value), target_qty: parseFloat(document.getElementById('trans-target-qty').value), reason: "分裝加工作業" };
+            e.preventDefault(); const data = { source_id: parseInt(document.getElementById('trans-source-id').value), target_id: parseInt(document.getElementById('trans-target-id').value), source_qty: parseFloat(document.getElementById('trans-source-qty').value), target_qty: parseFloat(document.getElementById('trans-target-qty').value), reason: "分裝加工" };
             const res = await fetch('/api/inventory/transform', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
-            if (res.ok) { alert("加工分裝作業成功完成"); closeModal('transform-modal'); fetchProducts(); } else { const err = await res.json(); alert(err.detail); }
+            if (res.ok) { closeModal('transform-modal'); fetchProducts(); }
         }
 
         async function handleEntityAdd(e) {
@@ -665,28 +820,32 @@ async def index():
 
         async function viewLogs(id, name) {
             const res = await fetch(`/api/logs/${id}`); const logs = await res.json();
-            document.getElementById('log-modal-title').innerText = `${name} - 全程追蹤稽核日誌`;
+            document.getElementById('log-modal-title').innerText = `${name} - 完整追蹤稽核日誌`;
             document.getElementById('log-table-body').innerHTML = logs.map(l => `
                 <tr class="border-b border-slate-100 hover:bg-slate-50 transition">
-                    <td class="py-5 px-3 font-mono text-sm text-slate-400 font-bold">${new Date(l.timestamp).toLocaleString()}</td>
-                    <td class="px-3"><span class="px-3 py-1.5 rounded text-[10px] font-black tracking-widest ${l.type==='VOID'?'bg-red-50 text-red-500':'bg-indigo-50 text-indigo-600'} uppercase border border-current opacity-70">${l.type}</span></td>
+                    <td class="py-5 px-3 font-mono text-sm text-slate-400 font-bold tracking-tighter">${new Date(l.timestamp).toLocaleString()}</td>
+                    <td class="px-3"><span class="px-3 py-1.5 rounded text-[10px] font-black tracking-widest ${l.type==='VOID'?'bg-red-50 text-red-500 border-red-200':'bg-indigo-50 text-indigo-600 border-indigo-200'} border uppercase">${l.type}</span></td>
                     <td class="px-3 text-sm font-black text-slate-700">${l.entity_name || '-'}</td>
-                    <td class="px-3 font-mono text-xs text-slate-400 font-bold">${l.order_id || '-'}</td>
+                    <td class="px-3 font-mono text-xs text-slate-400 font-bold uppercase tracking-tighter">${l.order_id || '--'}</td>
                     <td class="px-3 text-right font-black text-sm ${l.delta_qty > 0 ? 'text-green-600' : 'text-red-600'} font-mono">${l.delta_qty > 0 ? '+' : ''}${l.delta_qty}</td>
-                    <td class="px-3 text-right text-slate-500 text-sm font-black font-mono">${l.after_qty}</td>
-                    <td class="px-3 text-right font-mono text-sm font-black text-indigo-700">$${l.unit_price.toLocaleString()}</td>
-                    <td class="px-3 text-slate-400 italic text-sm font-bold">${l.reason || '-'}</td>
+                    <td class="px-3 text-right text-slate-500 text-sm font-black font-mono opacity-60">${l.after_qty}</td>
+                    <td class="px-3 text-right font-mono text-sm font-black text-indigo-700">$${l.unit_price.toFixed(1)}</td>
+                    <td class="px-3 text-slate-400 italic text-sm font-bold tracking-tighter">${l.reason || '-'}</td>
                 </tr>`).join('');
             showModal('log-modal');
         }
 
         function filterByType(type) {
             const btns = { 'all': 'filter-all', '原料': 'filter-raw', '成品': 'filter-prod' };
-            Object.keys(btns).forEach(k => { document.getElementById(btns[k]).className = (k === type) ? "px-4 py-2 rounded-xl text-sm font-bold bg-green-600 text-white shadow-sm border border-green-700 transition-all" : "px-4 py-2 rounded-xl text-sm font-bold text-slate-500 hover:bg-slate-50 transition-all"; });
+            Object.keys(btns).forEach(k => { document.getElementById(btns[k]).className = (k === type) ? "px-4 py-2 rounded-xl text-sm font-bold bg-green-600 text-white shadow-sm border border-green-700" : "px-4 py-2 rounded-xl text-sm font-bold text-slate-500 hover:bg-slate-50"; });
             renderProducts(type === 'all' ? allProducts : allProducts.filter(p => p.prod_type === type));
         }
 
-        function handleSearch(e) { const q = e.target.value.toLowerCase(); renderProducts(allProducts.filter(p => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q))); }
+        function handleSearch(e) { 
+            const q = e.target.value.toLowerCase(); 
+            const filtered = allProducts.filter(p => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || (p.location && p.location.toLowerCase().includes(q)));
+            renderProducts(filtered); 
+        }
 
         window.onload = init;
     </script>
