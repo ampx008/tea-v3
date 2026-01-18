@@ -1,0 +1,25 @@
+Python 暫存檔
+
+pycache/
+*.py[cod]
+*$py.class
+
+虛擬環境 (我們不需要追蹤這個，因為每台電腦都要自己建立)
+
+venv/
+ENV/
+env/
+
+資料庫檔案 (非常重要！會計資料不應直接上傳至 GitHub，建議本地備份即可)
+
+tea_inventory.db
+
+系統檔案
+
+.DS_Store
+Thumbs.db
+
+編輯器設定
+
+.vscode/
+.idea/
