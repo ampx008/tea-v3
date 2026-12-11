@@ -195,7 +195,8 @@ def create_order(order: OrderCreate):
     conn = sqlite3.connect(DB_FILE); cursor = conn.cursor()
     try:
         prefix = "SO" if order.type == "OUT" else "PO"
-        order_no = f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        # 加上微秒，避免同一秒內建立同類型單據時單號撞號
+        order_no = f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
         total_amt = sum(item.qty * item.unit_price for item in order.items)
         cursor.execute("INSERT INTO orders (id, type, entity_id, total_amount, note) VALUES (?,?,?,?,?)",
                        (order_no, order.type, order.entity_id, total_amt, order.note))
