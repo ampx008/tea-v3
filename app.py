@@ -239,6 +239,7 @@ def update_existing_order(order_id: str, order_data: OrderCreate):
             res = cursor.fetchone()
             old_qty, old_avg_cost = res
             if order_data.type == 'OUT':
+                if old_qty < item.qty: raise Exception(f"庫存不足")
                 new_qty = old_qty - item.qty
                 new_avg_cost = old_avg_cost
             else:
@@ -262,10 +263,20 @@ def void_order(order_id: str):
         cursor.execute("SELECT product_id, delta_qty, unit_price, entity_id FROM inventory_logs WHERE order_id = ?", (order_id,))
         items = cursor.fetchall()
         for pid, delta, price, eid in items:
-            cursor.execute("SELECT current_stock FROM products WHERE id = ?", (pid,))
-            old_qty = cursor.fetchone()[0]
+            cursor.execute("SELECT current_stock, avg_cost FROM products WHERE id = ?", (pid,))
+            old_qty, old_avg_cost = cursor.fetchone()
             new_qty = old_qty - delta
-            cursor.execute("UPDATE products SET current_stock = ? WHERE id = ?", (new_qty, pid))
+            # 作廢進貨單時把該批成本從總成本中扣除，還原平均成本
+            if order_type == 'IN' and delta > 0:
+                if new_qty > 0:
+                    new_avg_cost = ((old_qty * old_avg_cost) - (delta * price)) / new_qty
+                elif new_qty == 0:
+                    new_avg_cost = 0
+                else:
+                    new_avg_cost = old_avg_cost
+            else:
+                new_avg_cost = old_avg_cost
+            cursor.execute("UPDATE products SET current_stock = ?, avg_cost = ? WHERE id = ?", (new_qty, new_avg_cost, pid))
             cursor.execute("INSERT INTO inventory_logs (product_id, entity_id, order_id, type, delta_qty, before_qty, after_qty, unit_price, reason) VALUES (?,?,?,?,?,?,?,?,?)",
                            (pid, eid, order_id, 'VOID', -delta, old_qty, new_qty, price, f"單據 {order_id} 作廢沖銷"))
         cursor.execute("UPDATE orders SET status = 'VOIDED' WHERE id = ?", (order_id,))
