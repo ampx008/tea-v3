@@ -224,12 +224,23 @@ def update_existing_order(order_id: str, order_data: OrderCreate):
         cursor.execute("SELECT status, type FROM orders WHERE id = ?", (order_id,))
         row = cursor.fetchone()
         if not row or row[0] == 'VOIDED': raise Exception("單據無法編輯")
-        cursor.execute("SELECT product_id, delta_qty FROM inventory_logs WHERE order_id = ? AND type IN ('IN', 'OUT')", (order_id,))
+        cursor.execute("SELECT product_id, delta_qty, unit_price, type FROM inventory_logs WHERE order_id = ? AND type IN ('IN', 'OUT')", (order_id,))
         old_logs = cursor.fetchall()
-        for pid, delta in old_logs:
-            cursor.execute("SELECT current_stock FROM products WHERE id = ?", (pid,))
-            curr_qty = cursor.fetchone()[0]
-            cursor.execute("UPDATE products SET current_stock = ? WHERE id = ?", (curr_qty - delta, pid))
+        for pid, delta, price, log_type in old_logs:
+            cursor.execute("SELECT current_stock, avg_cost FROM products WHERE id = ?", (pid,))
+            curr_qty, curr_avg_cost = cursor.fetchone()
+            reversed_qty = curr_qty - delta
+            # 沖銷舊進貨單時比照作廢，把該批成本自總成本扣除還原平均成本
+            if log_type == 'IN' and delta > 0:
+                if reversed_qty > 0:
+                    reversed_avg_cost = ((curr_qty * curr_avg_cost) - (delta * price)) / reversed_qty
+                elif reversed_qty == 0:
+                    reversed_avg_cost = 0
+                else:
+                    reversed_avg_cost = curr_avg_cost
+            else:
+                reversed_avg_cost = curr_avg_cost
+            cursor.execute("UPDATE products SET current_stock = ?, avg_cost = ? WHERE id = ?", (reversed_qty, reversed_avg_cost, pid))
         cursor.execute("DELETE FROM inventory_logs WHERE order_id = ? AND type IN ('IN', 'OUT')", (order_id,))
         new_total = sum(i.qty * i.unit_price for i in order_data.items)
         cursor.execute("UPDATE orders SET entity_id = ?, total_amount = ?, note = ? WHERE id = ?", 

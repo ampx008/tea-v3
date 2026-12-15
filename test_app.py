@@ -141,3 +141,21 @@ def test_edit_out_order_beyond_stock_blocked_and_rolled_back(client):
     assert client.get("/api/products").json()[0]["current_stock"] == 70
     detail = client.get(f"/api/orders/{out['order_no']}").json()
     assert detail["items"][0]["qty"] == 30
+
+
+def test_edit_in_order_restores_average_cost(client):
+    pid = seed(client)
+    client.post("/api/orders", json={"type": "IN", "entity_id": 1,
+        "items": [{"product_id": pid, "qty": 100, "unit_price": 50}]})
+    second = client.post("/api/orders", json={"type": "IN", "entity_id": 1,
+        "items": [{"product_id": pid, "qty": 100, "unit_price": 70}]}).json()
+    prod = client.get("/api/products").json()[0]
+    assert (prod["current_stock"], prod["avg_cost"]) == (200, 60)
+    # Editing the second purchase 100@70 -> 100@90 must first reverse the
+    # original batch cost: correct avg = (100*50 + 100*90) / 200 = 70
+    r = client.put(f"/api/orders/{second['order_no']}", json={"type": "IN", "entity_id": 1,
+        "items": [{"product_id": pid, "qty": 100, "unit_price": 90}]})
+    assert r.status_code == 200, r.text
+    prod = client.get("/api/products").json()[0]
+    assert prod["current_stock"] == 200
+    assert prod["avg_cost"] == 70
